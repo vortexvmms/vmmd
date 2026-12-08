@@ -51,6 +51,7 @@ from .modules.planning.router import PlanningContext, build_planning_router; fro
 from .modules.projects.router import ProjectModuleContext, build_projects_router
 from .modules.equipment.router import EquipmentContext, build_equipment_router
 from .modules.store.router import router as store_router
+from .modules.integration.manpower import build_manpower_integration_router
 from .modules.integration.router import build_integration_router
 from .modules.lifting.router import LiftingContext, build_lifting_router
 from .modules.worker_documents.router import WorkerDocumentsContext, build_worker_documents_router
@@ -123,6 +124,7 @@ app.include_router(build_equipment_router(EquipmentContext(
 
 
 app.include_router(build_integration_router())
+app.include_router(build_manpower_integration_router())
 app.include_router(report_images_router)
 app.include_router(build_lifting_router(LiftingContext(
     get_current_user=get_current_user, shared_client=shared_client, rest_url=REST,

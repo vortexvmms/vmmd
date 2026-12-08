@@ -26,12 +26,13 @@ FIELDS = ('record_id', 'work_date', 'worker_code', 'worker_name', 'site_code',
           'shift_type', 'normal_hours', 'ot_hours', 'day_type', 'submitted_at', 'updated_at')
 
 
-def build_integration_router():
+def integration_key_auth(hashes_setting: str, expiry_setting: str):
+    """Build a scoped bearer check with its own rotation and rate-limit state."""
     windows = {}
 
     async def authenticate(request: Request):
-        hashes = [s.strip() for s in os.getenv('VCMS_INTEGRATION_KEY_HASHES', '').split(',') if s.strip()]
-        expiry = os.getenv('VCMS_INTEGRATION_EXPIRES_AT', '')
+        hashes = [s.strip() for s in os.getenv(hashes_setting, '').split(',') if s.strip()]
+        expiry = os.getenv(expiry_setting, '')
         try:
             expires = datetime.fromisoformat(expiry.replace('Z', '+00:00'))
             valid = expires.tzinfo is not None and expires > datetime.now(timezone.utc)
@@ -57,6 +58,14 @@ def build_integration_router():
         if len(window) >= 60:
             raise HTTPException(429, 'Integration rate limit exceeded', headers={'Retry-After': '60'})
         window.append(now)
+
+    return authenticate
+
+
+def build_integration_router():
+    authenticate = integration_key_auth(
+        'VCMS_INTEGRATION_KEY_HASHES', 'VCMS_INTEGRATION_EXPIRES_AT'
+    )
 
     async def export(request, response, start, end, site_code, worker_code, cursor, limit):
         if end < start or (end - start).days >= 62:
