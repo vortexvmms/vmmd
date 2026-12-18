@@ -97,3 +97,21 @@ test('payroll cannot open the start-time editor',async ({page},testInfo)=>{
   await card.getByRole('button',{name:'More',exact:true}).click();
   await expect(card.getByRole('button',{name:'Edit Work Start Time',exact:true})).toHaveCount(0);
 });
+
+test('adding a worker to a submitted site prompts for and sends the correction reason',async ({page})=>{
+  await correctionFixture(page,{partial:false});
+  const writes=[];
+  await page.route('**/api/v1/attendance/transferable*',route=>route.fulfill({json:[
+    {worker_id:'w-new',name:'Missing Worker',worker_code:'VEW120',current_site:null}
+  ]}));
+  await page.route('**/api/v1/attendance/transfer',route=>{
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({json:{ok:true,moved:true,from:null}});
+  });
+  await page.locator('#addbtn').click();
+  await expect(page.locator('#tr-list')).toContainText('Missing Worker');
+  page.once('dialog',dialog=>dialog.accept('Missed during original submission'));
+  await page.locator('.tr-pick').click();
+  await expect.poll(()=>writes.length).toBe(1);
+  expect(writes[0].correction_reason).toBe('Missed during original submission');
+});

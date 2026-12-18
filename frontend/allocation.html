@@ -745,60 +745,44 @@
     // two-pass save handles everything.
     function save() { return persistAllocation(); }
 
-    async function callBulk(siteId, workerIds) {
-      const r = await vmmsApi("/api/v1/allocations/bulk", {
-        method: "POST",
-        body: JSON.stringify({
-          work_date: document.getElementById("date").value,
-          site_id: siteId,
-          worker_ids: workerIds,
-        }),
-      });
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.detail || "Could not save");
-      return data;
-    }
-
-
-    // Worker mode: apply the whole day in one click.
-    // Two passes so the backend's "already on another site" guard never trips:
-    //   pass 1 removes movers from their old site, pass 2 adds them to the new one.
+    // Apply the complete day in one database transaction, including site moves.
     async function saveAll() {
       const btn = document.getElementById("save");
       btn.disabled = true; btn.textContent = "Saving…";
       try {
-        const ids = SITES.map(s => s.id);
-        const newBySite = {}, curBySite = {};
-        ids.forEach(id => { newBySite[id] = new Set(); curBySite[id] = new Set(); });
-        Object.entries(ASSIGN).forEach(([w, s]) => { if (s && newBySite[s]) newBySite[s].add(w); });
-        ALLOC.forEach(a => { if (curBySite[a.site_id]) curBySite[a.site_id].add(a.worker_id); });
-
-        let added = 0, removed = 0;
-        // pass 1 — shrink sites in parallel. Every call touches a different
-        // site, so there is no conflict and large allocations save much faster.
-        const shrink=[];
-        for (const id of ids) {
-          const cur = curBySite[id], nw = newBySite[id];
-          if ([...cur].some(w => !nw.has(w))) {
-            shrink.push(callBulk(id, [...cur].filter(w => nw.has(w))));
+        const assignments = Object.fromEntries(SITES.map(site => [site.id, []]));
+        Object.entries(ASSIGN).forEach(([worker, site]) => { if (site && assignments[site]) assignments[site].push(worker); });
+        // The picker displays one site per worker. Retain any unchanged split-day
+        // allocations that are present in the loaded day.
+        ALLOC.forEach(row => {
+          if (ASSIGN[row.worker_id] === ORIG[row.worker_id] && assignments[row.site_id]
+              && !assignments[row.site_id].includes(row.worker_id)) {
+            assignments[row.site_id].push(row.worker_id);
           }
-        }
-        (await settleBulk(shrink)).forEach(d=>{added+=d.added;removed+=d.removed;});
-        // pass 2 — grow sites in parallel after movers have been removed.
-        const grow=[];
-        for (const id of ids) {
-          const cur = curBySite[id], nw = newBySite[id];
-          if ([...nw].some(w => !cur.has(w))) {
-            grow.push(callBulk(id, [...nw]));
+        });
+        let reason = null, data;
+        for (;;) {
+          const response = await vmmsApi("/api/v1/allocations/day", {
+            method: "POST",
+            body: JSON.stringify({work_date: document.getElementById("date").value,
+              assignments, correction_reason: reason}),
+          });
+          data = await response.json();
+          if (response.ok) break;
+          if (response.status === 400 && /correction reason/i.test(data.detail || "") && !reason) {
+            reason = prompt("This site's attendance was submitted. Enter the reason for adding workers (required; recorded in the audit log):");
+            if (!reason || !reason.trim()) throw new Error("Correction reason required. No changes were saved.");
+            reason = reason.trim();
+            continue;
           }
+          throw new Error(data.detail || "Could not save allocation");
         }
-        (await settleBulk(grow)).forEach(d=>{added+=d.added;removed+=d.removed;});
-        toast(`✓ Saved — ${added} added, ${removed} removed across all sites`, true, true);
+        toast(`✓ Saved — ${data.added} added, ${data.removed} removed across all sites`, true, true);
         await loadDay();
         return true;
       } catch (ex) {
         toast(ex.message, true);
-        await loadDay();   // resync so the screen matches the database after a partial save
+        await loadDay();
         return false;
       } finally {
         updateStatus();
@@ -939,12 +923,6 @@
 
     // All counts and previews use the same selected day and assignment model.
     let allocationBusy = false;
-    async function settleBulk(calls){
-      const results=await Promise.allSettled(calls);
-      const failed=results.find(r=>r.status==='rejected');
-      if(failed)throw failed.reason;
-      return results.map(r=>r.value);
-    }
     function setAllocationBusy(busy) {
       allocationBusy = busy;
       document.querySelector('header').inert = busy;

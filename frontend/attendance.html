@@ -878,10 +878,16 @@
         if (ans === null) return;
         keep = ans.trim().toUpperCase().startsWith("S");
       }
+      let correctionReason = null;
+      if (ROWS.some(row => row.submitted)) {
+        correctionReason = prompt("This site's attendance was submitted. Enter the reason for adding this worker (required; recorded in the audit log):");
+        if (!correctionReason || !correctionReason.trim()) { toast("Correction reason required. Worker was not added.", true); return; }
+        correctionReason = correctionReason.trim();
+      }
       try {
         const r = await vmmsApi("/api/v1/attendance/transfer", {
           method: "POST",
-          body: JSON.stringify({ work_date: document.getElementById("date").value, worker_id: workerId, to_site_id: document.getElementById("site").value, keep_other: keep }),
+          body: JSON.stringify({ work_date: document.getElementById("date").value, worker_id: workerId, to_site_id: document.getElementById("site").value, keep_other: keep, correction_reason: correctionReason }),
         });
         const d = await r.json();
         if (!r.ok) throw new Error(d.detail || "Could not move the worker");

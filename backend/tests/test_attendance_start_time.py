@@ -95,12 +95,10 @@ def test_scope_and_payroll_lock(db,monkeypatch,role):
     assert exc.value.status_code==404
     async def locked(*args):return True
     monkeypatch.setattr(main,'month_locked',locked)
-    if role != 'admin':
-        with pytest.raises(HTTPException) as exc:
-            run(main.mark_attendance(main.AttendanceMark(allocation_id='a1',start_time='07:00'),user(role)))
-        assert exc.value.status_code==403
+    with pytest.raises(HTTPException) as exc:
+        run(main.mark_attendance(main.AttendanceMark(allocation_id='a1',start_time='07:00'),user(role)))
+    assert exc.value.status_code==403
     assert not db[1]
-    assert run(main.mark_attendance(main.AttendanceMark(allocation_id='a1',start_time='07:00'),user('admin')))['ok']
 
 
 @pytest.mark.parametrize('role', main.SUPERVISOR_ROLES)

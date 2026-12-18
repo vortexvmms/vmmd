@@ -125,8 +125,8 @@ create table if not exists public.site_supervisors (
 
 -- ============================================================
 -- 5. ALLOCATIONS  (one worker → one site → one date)
---    UNIQUE (work_date, worker_id) is the database-level
---    guarantee behind spec rule FR-4.2 (no double allocation).
+--    The per-site unique key retains cancelled rows for correction and permits
+--    intentional split days. Application transactions guard normal cross-site moves.
 -- ============================================================
 create table if not exists public.allocations (
   id          uuid primary key default gen_random_uuid(),
@@ -138,7 +138,7 @@ create table if not exists public.allocations (
   updated_by  uuid references public.users (id),
   created_at  timestamptz not null default now(),
   updated_at  timestamptz not null default now(),
-  constraint uq_one_site_per_day unique (work_date, worker_id)
+  constraint uq_worker_site_per_day unique (work_date, worker_id, site_id)
 );
 
 create index if not exists idx_alloc_date       on public.allocations (work_date);
