@@ -6,7 +6,7 @@ async function fixture(page){
  await page.addInitScript(()=>localStorage.setItem('vmms_session',JSON.stringify({access_token:'test',refresh_token:'test',expires_at:Date.now()+3600000})));
  await page.route('**/api/v1/**',async route=>{
  const ep=new URL(route.request().url()).pathname.split('/api/v1/')[1];
- if(ep==='allocations/bulk'){const data=route.request().postDataJSON();saves.push(data);alloc=alloc.filter(a=>a.site_id!==data.site_id).concat(data.worker_ids.map(id=>({worker_id:id,site_id:data.site_id,site_name:sites.find(s=>s.id===data.site_id).site_name})));return route.fulfill({json:{added:1,removed:0}});}
+ if(ep==='allocations/day'){const data=route.request().postDataJSON();saves.push(data);alloc=Object.entries(data.assignments).flatMap(([siteId,ids])=>ids.map(id=>({worker_id:id,site_id:siteId,site_name:sites.find(s=>s.id===siteId).site_name})));return route.fulfill({json:{added:1,removed:0}});}
  const requests=sites.map(s=>({site_id:s.id,site_name:s.site_name,worker_id:'w1',worker_name:workers[0].name,worker_code:'VTX015'}));
  return route.fulfill({json:ep==='me'?{role:'admin',name:'Test Administrator',user_id:'u1'}:ep==='sites'?sites:ep==='workers'?workers:ep==='allocations'?alloc:ep==='requests'?requests:[]});
  });
@@ -21,7 +21,7 @@ test('desktop assignments survive view changes, update site totals, review and s
  await page.locator('#tab-site').click();await expect(page.locator('tr.edited')).toHaveCount(1);await expect(page.locator('.desktop-site-panels')).toContainText('Available workers');
  await page.locator('#tab-requests').click();await expect(page.locator('tr.edited')).toHaveCount(2);await expect(page.locator('#summary')).toContainText('1/2 requested workers allocated');
  await expect(page.locator('#selcount')).toHaveText('1 unsaved change');await page.locator('#save').click();await expect(page.locator('tr.edited')).toHaveCount(0);
- expect(saves).toHaveLength(1);expect(saves[0].worker_ids).toEqual(['w1']);
+ expect(saves).toHaveLength(1);expect(saves[0].assignments.s1).toEqual(['w1']);
 });
 test('desktop full names, filters and narrower desktop fit without page overflow',async({page},info)=>{
  test.skip(info.project.name!=='desktop-chromium');await fixture(page);
@@ -83,7 +83,7 @@ test('failed save never opens a broadcast, and saved incomplete days do not show
  await expect(page.locator('#alloc-kpis')).toContainText('Unmet requests');
  await page.evaluate(()=>{ASSIGN.w1='s1';render();});
  await expect(page.locator('#alloc-exceptions')).toContainText('1 site request(s) unmet');
- await page.route('**/api/v1/allocations/bulk',r=>r.fulfill({status:409,json:{detail:'Attendance already recorded'}}));
+ await page.route('**/api/v1/allocations/day',r=>r.fulfill({status:409,json:{detail:'Attendance already recorded'}}));
  await page.locator('#generate-whatsapp').click();
  await expect(page.locator('#allocation-message')).not.toBeVisible();
  await expect(page.locator('#toast')).toContainText('Attendance already recorded');

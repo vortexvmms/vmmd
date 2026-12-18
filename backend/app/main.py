@@ -11,6 +11,7 @@ Phase 7 adds the Site Supervisor module + the OT hours engine
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import uuid
 from datetime import date as date_cls, datetime, timedelta, timezone
@@ -58,6 +59,7 @@ from .modules.worker_documents.router import WorkerDocumentsContext, build_worke
 from .modules.worker_photos.router import build_worker_photos_router
 
 app = FastAPI(title="VCMS API", version="0.88.0")
+allocation_log = logging.getLogger(__name__)
 install_error_handlers(app)
 app.add_middleware(GZipMiddleware, minimum_size=750, compresslevel=5)
 
@@ -800,6 +802,13 @@ class AllocationBulk(BaseModel):
     work_date: str          # YYYY-MM-DD
     site_id: str
     worker_ids: list[str]
+    correction_reason: str | None = None
+
+
+class AllocationDay(BaseModel):
+    work_date: str
+    assignments: dict[str, list[str]]
+    correction_reason: str | None = None
 
 
 class AllocationCopy(BaseModel):
@@ -813,7 +822,34 @@ class AllocationClear(BaseModel):
 
 def require_allocator(user: dict):
     if user["role"] not in FULL_ROLES:
-        raise HTTPException(status_code=403, detail="Only the Main Supervisor or Administrator can edit allocations")
+        raise HTTPException(status_code=403, detail="Only authorised management can edit allocations")
+
+
+def raise_allocation_error(response: httpx.Response, fallback: str):
+    """Expose expected database conflicts without leaking SQL or personal data."""
+    try:
+        error = response.json()
+    except ValueError:
+        error = {}
+    code = error.get("code")
+    message = error.get("message", "")
+    allocation_log.error("Allocation RPC failed: status=%s code=%s", response.status_code, code)
+    if "Payroll month is closed" in message:
+        raise HTTPException(status_code=409, detail="Payroll month is closed. This correction is blocked.")
+    if "Correction reason required" in message:
+        raise HTTPException(status_code=400, detail="A correction reason is required for a submitted day.")
+    if "another site" in message or "another site on this date" in message:
+        raise HTTPException(status_code=409, detail=message)
+    if "Attendance already" in message or "attendance at another site" in message:
+        raise HTTPException(status_code=409, detail=message)
+    if code == "23514":
+        raise HTTPException(status_code=409,
+                            detail="Worker attendance or split-day allocation conflicts with this change. Review the worker's day first.")
+    if code == "23505":
+        raise HTTPException(status_code=409, detail="Duplicate allocation. Reload and try again.")
+    if code == "42501" or response.status_code in (401, 403):
+        raise HTTPException(status_code=403, detail="Permission denied for this correction.")
+    raise HTTPException(status_code=503, detail=fallback + ". Please try again or contact support.")
 
 
 @app.get("/api/v1/allocations")
@@ -840,80 +876,32 @@ async def list_allocations(date: str, user: dict = Depends(get_current_user)):
 @app.post("/api/v1/allocations/bulk")
 async def save_allocation(body: AllocationBulk, user: dict = Depends(get_current_user)):
     require_allocator(user)
-    requested = set(body.worker_ids)
-
     async with shared_client() as client:
-        # everything already allocated on this date (all sites)
-        r = await client.get(
-            f"{REST}/allocations",
-            params={"work_date": f"eq.{body.work_date}", "status": "eq.allocated",
-                    "select": "id,site_id,worker_id,sites(site_name),"
-                              "workers(name),attendance(id)"},
+        r = await client.post(
+            f"{REST}/rpc/save_site_allocation",
             headers=supabase_headers(user["token"]),
+            json={"p_work_date": body.work_date, "p_site_id": body.site_id,
+                  "p_worker_ids": body.worker_ids,
+                  "p_reason": body.correction_reason},
         )
         if r.status_code != 200:
-            raise HTTPException(status_code=500, detail="Could not check existing allocations")
-        existing = r.json()
+            raise_allocation_error(r, "Could not save allocation")
+        return r.json()
 
-        # hard stop: worker already on ANOTHER site that day (spec FR-4.2)
-        conflicts = [
-            f'{(a.get("workers") or {}).get("name", "?")} → {(a.get("sites") or {}).get("site_name", "?")}'
-            for a in existing
-            if a["worker_id"] in requested and a["site_id"] != body.site_id
-        ]
-        if conflicts:
-            raise HTTPException(
-                status_code=409,
-                detail="Already allocated elsewhere that day: " + "; ".join(conflicts))
 
-        this_site = {a["worker_id"]: a["id"] for a in existing if a["site_id"] == body.site_id}
-        to_remove = [aid for wid, aid in this_site.items() if wid not in requested]
-        to_add = [wid for wid in requested if wid not in this_site]
-
-        # DATA-INTEGRITY GUARD: never delete an allocation that already has an
-        # attendance record. attendance.allocation_id is ON DELETE CASCADE, so
-        # removing such a worker would silently wipe his marked hours for that day.
-        # (Normal same-day / next-day editing has no attendance yet, so it is
-        #  unaffected — this only protects days already worked.)
-        has_att = {a["id"]: bool(a.get("attendance"))
-                   for a in existing}
-        name_by_alloc = {a["id"]: (a.get("workers") or {}).get("name", "?")
-                         for a in existing}
-        blocked = [name_by_alloc[aid] for aid in to_remove if has_att.get(aid)]
-        if blocked:
-            raise HTTPException(
-                status_code=409,
-                detail=("Attendance is already recorded for that day, so these worker(s) "
-                        "cannot be removed here: " + ", ".join(sorted(blocked)) +
-                        ". Correct their record in Attendance instead."))
-
-        if to_remove:
-            d = await client.delete(
-                f"{REST}/allocations",
-                params={"id": f"in.({','.join(to_remove)})"},
-                headers=supabase_headers(user["token"]),
-            )
-            if d.status_code not in (200, 204):
-                raise HTTPException(status_code=500, detail="Could not remove workers")
-
-        if to_add:
-            i = await client.post(
-                f"{REST}/allocations",
-                headers={**supabase_headers(user["token"]), "Prefer": "return=minimal"},
-                json=[{"work_date": body.work_date, "site_id": body.site_id,
-                       "worker_id": wid, "status": "allocated",
-                       "created_by": user["user_id"], "updated_by": user["user_id"]}
-                      for wid in to_add],
-            )
-            if i.status_code not in (200, 201):
-                raise HTTPException(status_code=500, detail="Could not save allocation")
-
-        await audit(client, user, "allocate", "allocation",
-                    f"{body.work_date}:{body.site_id}",
-                    {"worker_ids": sorted(this_site.keys())},
-                    {"worker_ids": sorted(requested)})
-
-        return {"ok": True, "added": len(to_add), "removed": len(to_remove)}
+@app.post("/api/v1/allocations/day")
+async def save_day_allocations(body: AllocationDay, user: dict = Depends(get_current_user)):
+    require_allocator(user)
+    async with shared_client() as client:
+        r = await client.post(
+            f"{REST}/rpc/save_day_allocations",
+            headers=supabase_headers(user["token"]),
+            json={"p_work_date": body.work_date, "p_assignments": body.assignments,
+                  "p_reason": body.correction_reason},
+        )
+        if r.status_code != 200:
+            raise_allocation_error(r, "Could not save the day allocation")
+        return r.json()
 
 
 @app.post("/api/v1/allocations/copy")
@@ -1432,8 +1420,8 @@ async def mark_attendance(body: AttendanceMark, user: dict = Depends(get_current
         if shift_type == "night" and end and _to_min(end) <= _to_min(start):
             end_nd = True
 
-        if user["role"] != "admin" and await month_locked(client, user["token"], alloc["work_date"]):
-            raise HTTPException(status_code=403, detail="Month closed by payroll — administrator only")
+        if await month_locked(client, user["token"], alloc["work_date"]):
+            raise HTTPException(status_code=403, detail="Payroll month is closed. Attendance corrections are blocked.")
 
         day_type = await get_day_type(client, user["token"], alloc["work_date"])
         normal, ot = (0.0, 0.0)
@@ -1456,10 +1444,7 @@ async def mark_attendance(body: AttendanceMark, user: dict = Depends(get_current
                    "shift_type": shift_type, "partial_leave_type": partial_leave,
                    "leave_portion": leave_portion, "leave_value": leave_value,
                    "edit_reason": body.edit_reason, "work_schedule": schedule}
-        # The allocation was already authorised through the user's RLS-scoped
-        # read above. Use the server-only key for the actual write so an outdated
-        # attendance UPDATE policy cannot silently discard a supervisor's save.
-        write_headers = service_headers() if SUPABASE_SERVICE_KEY else supabase_headers(user["token"])
+        write_headers = supabase_headers(user["token"])
         if att:
             ru = await client.patch(
                 f"{REST}/attendance", params={"id": f"eq.{att['id']}"},
@@ -1471,8 +1456,9 @@ async def mark_attendance(body: AttendanceMark, user: dict = Depends(get_current
                 headers={**write_headers, "Prefer": "return=representation"},
                 json={**payload, "allocation_id": body.allocation_id})
         if ru.status_code not in (200, 201):
-            raise HTTPException(status_code=500,
-                detail=f"Could not save attendance (db {ru.status_code}: {ru.text[:160]})")
+            allocation_log.error("Attendance write failed: status=%s", ru.status_code)
+            raise HTTPException(status_code=503,
+                detail="Could not save attendance. Check your permissions and try again.")
         if not ru.json():
             raise HTTPException(status_code=500,
                 detail="Attendance not saved — the update matched no row (permission / RLS, or the day changed). Reload the day and try again.")
@@ -1539,7 +1525,7 @@ async def recompute_worker_day(client, token, work_date: str, worker_id: str,
     """When a worker has 2+ sites on the same date, recompute all his segments
     together so normal hours are counted once for the day (site request 22/07/2026).
     Returns {allocation_id: (normal, ot)} or {} if he only has one site."""
-    headers = service_headers() if SUPABASE_SERVICE_KEY else supabase_headers(token)
+    headers = supabase_headers(token)
     r = await client.get(
         f"{REST}/allocations",
         params={"work_date": f"eq.{work_date}", "worker_id": f"eq.{worker_id}",
@@ -1578,8 +1564,8 @@ async def bulk_end(body: BulkEnd, user: dict = Depends(get_current_user)):
         rows = await _load_day(client, user["token"], body.work_date, body.site_id)
         if not rows:
             raise HTTPException(status_code=404, detail="No allocation for that site/date (or not your site)")
-        if user["role"] != "admin" and await month_locked(client, user["token"], body.work_date):
-            raise HTTPException(status_code=403, detail="Month closed by payroll — administrator only")
+        if await month_locked(client, user["token"], body.work_date):
+            raise HTTPException(status_code=403, detail="Payroll month is closed. Attendance corrections are blocked.")
         day_type = await get_day_type(client, user["token"], body.work_date)
         # When allocation_ids is given, only those workers get the time (group
         # apply); otherwise every present worker at the site does (whole-site).
@@ -1588,7 +1574,7 @@ async def bulk_end(body: BulkEnd, user: dict = Depends(get_current_user)):
         attempted = 0
         updated = 0
         failed: list[str] = []
-        write_headers = service_headers() if SUPABASE_SERVICE_KEY else supabase_headers(user["token"])
+        write_headers = supabase_headers(user["token"])
         saves: list[tuple[str, object]] = []
 
         async def save_end_time(a: dict, att: dict, payload: dict):
@@ -1665,8 +1651,8 @@ async def present_all(body: SubmitDay, user: dict = Depends(get_current_user)):
         rows = await _load_day(client, user["token"], body.work_date, body.site_id)
         if not rows:
             raise HTTPException(status_code=404, detail="No allocation for that site/date (or not your site)")
-        if user["role"] != "admin" and await month_locked(client, user["token"], body.work_date):
-            raise HTTPException(status_code=403, detail="Month closed by payroll — administrator only")
+        if await month_locked(client, user["token"], body.work_date):
+            raise HTTPException(status_code=403, detail="Payroll month is closed. Attendance corrections are blocked.")
         day_type = await get_day_type(client, user["token"], body.work_date)
         added = 0
         for a in rows:
@@ -1693,8 +1679,8 @@ async def submit_day(body: SubmitDay, user: dict = Depends(get_current_user)):
         rows = await _load_day(client, user["token"], body.work_date, body.site_id)
         if not rows:
             raise HTTPException(status_code=404, detail="No allocation for that site/date (or not your site)")
-        if user["role"] != "admin" and await month_locked(client, user["token"], body.work_date):
-            raise HTTPException(status_code=403, detail="Month closed by payroll — administrator only")
+        if await month_locked(client, user["token"], body.work_date):
+            raise HTTPException(status_code=403, detail="Payroll month is closed. Attendance corrections are blocked.")
 
         # MORNING stage (toolbox meeting): everyone must be verified — present, or
         # marked absent / MC. No end times needed yet. Nothing is locked.
@@ -1723,24 +1709,24 @@ async def submit_day(body: SubmitDay, user: dict = Depends(get_current_user)):
             raise HTTPException(status_code=400,
                                 detail="End time missing for: " + ", ".join(missing[:5]) +
                                        (f" (+{len(missing)-5} more)" if len(missing) > 5 else ""))
-        att_ids = [a["attendance"]["id"] for a in rows if a.get("attendance")]
-        # Authorization was already established by the user's RLS-scoped read
-        # above. Use the server-only key for the final lock, just as individual
-        # end-time saves do, and verify every row was actually updated.
-        write_headers = service_headers() if SUPABASE_SERVICE_KEY else supabase_headers(user["token"])
-        r = await client.patch(
-            f"{REST}/attendance",
-            params={"id": f"in.({','.join(att_ids)})"},
-            headers={**write_headers, "Prefer": "return=representation"},
-            json={"submitted_at": "now()", "submitted_by": user["user_id"]},
-        )
-        saved_rows = r.json() if r.status_code in (200, 201) else []
-        if len(saved_rows) != len(att_ids):
-            raise HTTPException(status_code=500,
-                                detail="End times were saved, but final submission was not confirmed. Please tap Submit End Times again.")
+        pending_ids = [a["attendance"]["id"] for a in rows
+                       if a.get("attendance") and not a["attendance"].get("submitted_at")]
+        if pending_ids:
+            r = await client.patch(
+                f"{REST}/attendance",
+                params={"id": f"in.({','.join(pending_ids)})", "submitted_at": "is.null"},
+                headers={**supabase_headers(user["token"]), "Prefer": "return=representation"},
+                json={"submitted_at": "now()", "submitted_by": user["user_id"]},
+            )
+            saved_rows = r.json() if r.status_code in (200, 201) else []
+            if len(saved_rows) != len(pending_ids):
+                raise HTTPException(status_code=409,
+                                    detail="Final submission changed during saving. Reload the day and review it before retrying.")
         await audit(client, user, "submit_day", "attendance",
-                    f"{body.work_date}:{body.site_id}", None, {"workers": len(att_ids)})
-        return {"ok": True, "stage": "evening", "submitted": len(att_ids)}
+                    f"{body.work_date}:{body.site_id}", None,
+                    {"newly_submitted": len(pending_ids), "total_submitted": len(rows)})
+        return {"ok": True, "stage": "evening", "submitted": len(rows),
+                "newly_submitted": len(pending_ids)}
 
 
 # ---------------- Wrong-site transfer (site request 22/07/2026) ----------------
@@ -1749,6 +1735,7 @@ class TransferBody(BaseModel):
     worker_id: str
     to_site_id: str
     keep_other: bool = False   # True = split day (also worked at the other site)
+    correction_reason: str | None = None
 
 
 @app.get("/api/v1/attendance/transferable")
@@ -1796,69 +1783,16 @@ async def transfer_worker(body: TransferBody, user: dict = Depends(get_current_u
     if user["role"] not in ATTENDANCE_ROLES:
         raise HTTPException(status_code=403, detail="Not allowed")
     async with shared_client() as client:
-        if user["role"] != "admin" and await month_locked(client, user["token"], body.work_date):
-            raise HTTPException(status_code=403, detail="Month closed by payroll — administrator only")
-
-        r = await client.get(
-            f"{REST}/allocations",
-            params={"work_date": f"eq.{body.work_date}", "worker_id": f"eq.{body.worker_id}",
-                    "status": "eq.allocated", "select": "id,site_id,sites(site_name),workers(name),attendance(id,submitted_at)"},
-            headers=supabase_headers(user["token"]))
-        rows = r.json() if r.status_code == 200 else []
-
-        rows = [a for a in rows if a["site_id"] != body.to_site_id]
-        if rows and body.keep_other:
-            # SPLIT DAY: keep the other site's record and add this site too
-            ins = await client.post(
-                f"{REST}/allocations",
-                headers={**supabase_headers(user["token"]), "Prefer": "return=minimal"},
-                json={"work_date": body.work_date, "site_id": body.to_site_id,
-                      "worker_id": body.worker_id, "status": "allocated",
-                      "created_by": user["user_id"], "updated_by": user["user_id"]})
-            if ins.status_code not in (200, 201):
-                raise HTTPException(status_code=500,
-                                    detail="Could not add the second site — the database may not allow split days yet")
-            await audit(client, user, "split_day", "allocation",
-                        f"{body.work_date}:{body.worker_id}", None,
-                        {"added_site": body.to_site_id, "reason": "worked at two sites today"})
-            return {"ok": True, "moved": True, "split": True,
-                    "from": (rows[0].get("sites") or {}).get("site_name", "?")}
-
-        if rows:
-            a = rows[0]
-            att = a.get("attendance")
-            if att and att.get("submitted_at"):
-                raise HTTPException(
-                    status_code=400,
-                    detail="That worker's day was already submitted at " +
-                           ((a.get("sites") or {}).get("site_name", "the other site")) +
-                           " — ask the administrator")
-            up = await client.patch(
-                f"{REST}/allocations", params={"id": f"eq.{a['id']}"},
-                headers={**supabase_headers(user["token"]), "Prefer": "return=minimal"},
-                json={"site_id": body.to_site_id, "updated_by": user["user_id"]})
-            if up.status_code not in (200, 204):
-                raise HTTPException(status_code=500, detail="Could not move the worker")
-            await audit(client, user, "transfer_worker", "allocation", a["id"],
-                        {"site_id": a["site_id"], "site": (a.get("sites") or {}).get("site_name")},
-                        {"site_id": body.to_site_id, "reason": "reported to this site"})
-            return {"ok": True, "moved": True,
-                    "from": (a.get("sites") or {}).get("site_name", "?"),
-                    "worker": (a.get("workers") or {}).get("name", "?")}
-
-        # not allocated anywhere today -> allocate him here
-        ins = await client.post(
-            f"{REST}/allocations",
-            headers={**supabase_headers(user["token"]), "Prefer": "return=minimal"},
-            json={"work_date": body.work_date, "site_id": body.to_site_id,
-                  "worker_id": body.worker_id, "status": "allocated",
-                  "created_by": user["user_id"], "updated_by": user["user_id"]})
-        if ins.status_code not in (200, 201):
-            raise HTTPException(status_code=500, detail="Could not add the worker")
-        await audit(client, user, "transfer_worker", "allocation",
-                    f"{body.work_date}:{body.worker_id}", None,
-                    {"site_id": body.to_site_id, "reason": "unallocated, reported to this site"})
-        return {"ok": True, "moved": True, "from": None}
+        r = await client.post(
+            f"{REST}/rpc/add_reported_worker",
+            headers=supabase_headers(user["token"]),
+            json={"p_work_date": body.work_date, "p_worker_id": body.worker_id,
+                  "p_to_site_id": body.to_site_id, "p_keep_other": body.keep_other,
+                  "p_reason": body.correction_reason},
+        )
+        if r.status_code != 200:
+            raise_allocation_error(r, "Could not add the worker")
+        return r.json()
 
 
 # ---------------- WhatsApp Generators (Phase 9 · spec §7, real formats) ----------------
@@ -2256,7 +2190,10 @@ async def month_locked(client: httpx.AsyncClient, token: str, work_date: str) ->
     r = await client.get(f"{REST}/month_locks",
                          params={"month": f"eq.{m}", "select": "month"},
                          headers=supabase_headers(token))
-    return r.status_code == 200 and bool(r.json())
+    if r.status_code != 200:
+        allocation_log.error("Payroll lock check failed: status=%s month=%s", r.status_code, m)
+        raise HTTPException(status_code=503, detail="Could not verify payroll status. Please try again.")
+    return bool(r.json())
 
 
 async def _range_rows(client, token, dfrom: str, dto: str, site_id: str | None):
