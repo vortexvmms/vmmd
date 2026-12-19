@@ -379,23 +379,73 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
     document.addEventListener("keydown",e=>{if(e.key==="Escape")closeKpi();});
     const KI={u:'<circle cx="9" cy="8" r="3"/><path d="M3.5 20c0-3 2.5-5 5.5-5s5.5 2 5.5 5"/>',lv:'<path d="M20 8s-4 0-8 4M4 20c6-2 8-6 8-8"/>',st:'<path d="M4 20V6l6-2 6 2v14M3 20h18"/>',cl:'<rect x="6" y="4.5" width="12" height="15" rx="2"/><path d="M9 10h6M9 13h6"/>',med:'<rect x="5" y="8" width="14" height="12" rx="2"/><path d="M12 11v6M9 14h6M9 4h6v4H9z"/>',sun:'<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>',mn:'<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',ck:'<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',bo:'<path d="M13 3L4 14h6l-1 7 9-11h-6z"/>',sg:'<path d="M4 6h16M4 6l6 6-6 6h16"/>'};
 
-    let MPEND=[], EPEND=[], RDATE="", PMPEND=[], PEPEND=[], PRDATE="", ME=null;
-    async function copyDaily(button,stage){
-      const messages={
-        morning:"Please submit today's morning attendance in VCMS. Mark each worker present or absent.",
-        request:"Please submit tomorrow's manpower request in VCMS before 4:00 PM today.",
-        evening:"Please submit today's end times in VCMS once work is complete."
-      };
-      const text="Good day, team! "+messages[stage]+" Thank you.";
-      try {
-        await navigator.clipboard.writeText(text);
-        button.textContent="Copied";
-        setTimeout(()=>button.textContent="Copy",1800);
-      } catch { window.prompt("Copy this reminder:",text); }
+    let RDATE="", PRDATE="", ME=null;
+    async function reminderData(path){
+      const response=await vmmsApi("/api/v1/"+path,{cache:"no-store"});
+      if(!response.ok) throw new Error("Submission lookup failed");
+      return response.json();
     }
-    function reminderText(stage,previous){ const arr=previous?(stage==="morning"?PMPEND:PEPEND):(stage==="morning"?MPEND:EPEND); const dt=previous?PRDATE:RDATE; const head=stage==="morning"?"*MORNING ATTENDANCE REMINDER*":"*END TIME REMINDER*"; const ask=stage==="morning"?"These sites have NOT marked morning attendance. Please mark present / absent:":"These sites have NOT submitted end times. Please submit:"; const lines=[head,"*"+fmtDMY(dt)+"*","",ask]; arr.forEach((s,i)=>lines.push(`${i+1}. ${s}`)); return lines.join("\n"); }
-    function copyReminder(stage,previous){ const t=reminderText(stage,previous); (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>alert("Reminder copied — paste it in the group")).catch(()=>window.prompt("Copy this reminder:",t)); }
-    function shareReminder(stage,previous){ window.open("https://wa.me/?text="+encodeURIComponent(reminderText(stage,previous)),"_blank"); }
+
+    async function reminderText(stage,date){
+      const request=stage==="request";
+      const [directory,submissions,off]=await Promise.all([
+        reminderData("sites?reminders=1"),
+        reminderData((request?"requests":"dashboard")+"?date="+date),
+        request?reminderData("site_off?date="+date):[]
+      ]);
+      const sites=directory.filter(site=>site.site_name.trim().toUpperCase()!=="HOME LEAVE" &&
+        (TIER[ME.role]!=="supervisor" || site.supervisors.some(s=>s.user_id===ME.user_id)));
+      let pending;
+      if(request){
+        const excluded=new Set([...off,...submissions.map(row=>row.site_id)]);
+        pending=sites.filter(site=>site.status==="active" && !excluded.has(site.id));
+      } else {
+        const names=stage==="morning"?submissions.morning_pending:submissions.evening_pending;
+        pending=names.filter(name=>name.trim().toUpperCase()!=="HOME LEAVE").map(name=>{
+          const matches=sites.filter(site=>site.site_name===name);
+          return matches.length===1?matches[0]:{site_name:name};
+        });
+      }
+      if(!pending.length) return "";
+      const [title,action]={
+        morning:["Morning attendance","Please mark each worker present or absent in VCMS."],
+        request:["Manpower request","Please submit tomorrow’s manpower request in VCMS before 4:00 PM today."],
+        evening:["End time submission","Please submit workers’ end times in VCMS once work is complete."]
+      }[stage];
+      const rows=pending.map((site,i)=>{
+        const names=(site.supervisors||[]).map(s=>s.name && s.name!=="?"?s.name:"Name unavailable");
+        const label=names.join(", ") || (site.supervisors?"No supervisor assigned":"Supervisor unavailable");
+        return (i+1)+". "+site.site_name+" — "+label;
+      });
+      return ["*"+title+" reminder*","Work date: "+fmtDMY(date),"","Pending sites and supervisors:",...rows,"",action,"Thank you."].join("\n");
+    }
+
+    async function sendReminder(stage,date,button,whatsapp=false){
+      if(button) { button.disabled=true; button.textContent="Checking…"; }
+      try {
+        const text=await reminderText(stage,date);
+        if(!text){ alert("No pending sites for "+fmtDMY(date)+"."); return; }
+        if(whatsapp){
+          location.href="https://wa.me/?text="+encodeURIComponent(text);
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(text);
+          if(button) button.textContent="Copied";
+          else alert("Reminder copied — paste it in the group");
+        } catch { window.prompt("Copy this reminder:",text); }
+      } catch { alert("Could not check pending sites. Please try again."); }
+      finally {
+        if(button){
+          button.disabled=false;
+          if(button.textContent==="Copied") setTimeout(()=>button.textContent="Copy",1800);
+          else button.textContent="Copy";
+        }
+      }
+    }
+    function copyDaily(button,stage){ return sendReminder(stage,localISODate(stage==="request"?1:0),button); }
+    function copyReminder(stage,previous){ return sendReminder(stage,previous?PRDATE:RDATE); }
+    function shareReminder(stage,previous){ return sendReminder(stage,previous?PRDATE:RDATE,null,true); }
 
     function onRoleSwitch(v){ v=v||(document.getElementById("rswitch")||{}).value; try{ localStorage.setItem("vmms_view_role",v);}catch(e){} const d=document.getElementById("rswitch"); if(d) d.value=v; const m=document.getElementById("mrswitch"); if(m) m.value=v; renderNav(v); }
 
@@ -471,7 +521,7 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
         document.getElementById('e-pend').previousElementSibling.textContent='PENDING';
         document.getElementById("e-pend").textContent=ep.length?ep.join(", "):"None — all submitted ✓";
         document.getElementById("e-done").textContent=ed.length?ed.join(", "):"None yet";
-        MPEND=mp; EPEND=ep; RDATE=d.date;
+        RDATE=d.date;
         const currentStates=await savedSiteStates(RDATE), currentReady=(currentStates||[]).filter(s=>s.ready&&ep.includes(s.name));
         const readyPanel=document.getElementById('ready-submissions');
         readyPanel.classList.toggle('hidden',!currentReady.length);
@@ -482,7 +532,7 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
         if(window.innerWidth>900&&managerFollow){const pdr=await vmmsApi("/api/v1/dashboard?date="+localISODate(-1));if(pdr.ok){pd=await pdr.json();prevOk=true;}}
         const pmp=prevOk?(pd.morning_pending||[]).filter(nl):[], pmd=prevOk?(pd.morning_completed||[]).filter(nl):[];
         const pep=prevOk?(pd.evening_pending||pd.pending_updates||[]).filter(nl):[], ped=prevOk?(pd.evening_completed||pd.completed_updates||[]).filter(nl):[];
-        PMPEND=pmp; PEPEND=pep; PRDATE=prevOk?(pd.date||localISODate(-1)):localISODate(-1);
+        PRDATE=prevOk?(pd.date||localISODate(-1)):localISODate(-1);
         const previousStates=PRDATE===RDATE?currentStates:await savedSiteStates(PRDATE);
         const previousReady=(previousStates||[]).filter(s=>s.ready&&pep.includes(s.name));
         const previousReadyNames=new Set(previousReady.map(s=>s.name));
