@@ -49,3 +49,26 @@ test('sidebar groups renamed pages without adding supervisor links',async({page}
  await expect(menu.locator('a[href="attendance.html"]')).toHaveText('Mark Attendance');
  await expect(menu.locator('a[href="verify.html"],a[href="users.html"]')).toHaveCount(0);
 });
+
+test('daily reminders name only pending sites and their supervisors',async({page})=>{
+ await fixture(page);
+ await page.addInitScript(()=>{
+   Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.reminder=text}});
+ });
+ const sites=['North','South','Off','HOME LEAVE','West'].map((site_name,id)=>({
+   id,site_name,status:'active',supervisors:id===0?[{name:'Ana'},{name:'Sam'}]:[]
+ }));
+ await page.route('**/api/v1/sites?reminders=1',r=>r.fulfill({json:sites}));
+ await page.route('**/api/v1/dashboard?*',r=>r.fulfill({json:{
+   date:new URL(r.request().url()).searchParams.get('date'),morning_pending:['North'],evening_pending:['South']
+ }}));
+ await page.route('**/api/v1/site_off?*',r=>r.fulfill({json:[2]}));
+ await page.route('**/api/v1/requests?*',r=>r.fulfill({json:[{site_id:0},{site_id:1}]}));
+ await page.goto('/home.html');
+ const buttons=page.locator('#daily-reminders button');
+ const expected=['North — Ana, Sam','West — No supervisor assigned','South — No supervisor assigned'];
+ for(let i=0;i<3;i++){
+   await buttons.nth(i).click();
+   await expect.poll(()=>page.evaluate(()=>window.reminder?.split('\n').filter(line=>/^\d+\./.test(line)))).toEqual(['1. '+expected[i]]);
+ }
+});
