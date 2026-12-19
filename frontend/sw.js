@@ -5,7 +5,7 @@
 // offline. Images/icons are cache-first for speed. API calls to the backend
 // and Supabase (cross-origin) are never touched — they go straight to network.
 
-const CACHE = 'vcms-v20261219-dashboard-recovery';
+const CACHE = 'vcms-v20261219-reminder-sites';
 const APP_SHELL = [
   'store-deliveries.html','js/store-deliveries.js?v=1','js/store-photo.js?v=1','css/store.css?v=20261118-deliveries',
   'js/report-images.js?v=20261114-private',

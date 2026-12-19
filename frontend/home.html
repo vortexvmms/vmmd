@@ -149,6 +149,15 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
     @media(max-width:900px){body.sup-mobile .home-wrap>div.reminder-column{display:block!important}body.sup-mobile .reminder-column .tasks{display:none!important}}
     #daily-reminders button { background:var(--vcms-brand,#0a058f); color:white; border:0; border-radius:7px; padding:8px 12px; font-weight:600; cursor:pointer }
     #daily-reminders .mini-row {display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 0}
+    #daily-reminders .daily-reminder{padding:10px 0;border-bottom:1px solid #EAECF0}
+    #daily-reminders .daily-reminder:last-child{border-bottom:0}
+    #daily-reminders .mini-row{align-items:flex-start;border:0;padding:0;gap:10px}
+    #daily-reminders .mini-row strong{display:block;font-size:13px;color:#172033}
+    #daily-reminders .reminder-date{display:block;margin-top:3px;font-size:11px;color:#667085}
+    #daily-reminders .reminder-sites{margin-top:8px;font-size:12px;line-height:1.5;color:#475467}
+    #daily-reminders .reminder-site-list{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0 0;padding:0;list-style:none}
+    #daily-reminders .reminder-site-list li{padding:3px 7px;border-radius:5px;background:#F2F4F7;color:#344054;overflow-wrap:anywhere}
+    #daily-reminders button:disabled{opacity:.5;cursor:default}
   </style>
 </head>
 <body class="shell legacy-blue-home">
@@ -225,9 +234,18 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
             <section class="mini-card" id="daily-reminders">
               <div class="mini-head">Daily reminders</div>
               <div class="mini-body">
-                <div class="mini-row">Morning attendance<button onclick="copyDaily(this,'morning')">Copy</button></div>
-                <div class="mini-row">Manpower request<button onclick="copyDaily(this,'request')">Copy</button></div>
-                <div class="mini-row">End time submission<button onclick="copyDaily(this,'evening')">Copy</button></div>
+                <div class="daily-reminder" data-stage="morning">
+                  <div class="mini-row"><div><strong>Morning attendance</strong><small class="reminder-date" id="reminder-morning-date">Today</small></div><button type="button" onclick="copyDaily(this,'morning')" aria-describedby="reminder-morning-date reminder-morning-sites" disabled>Copy</button></div>
+                  <div class="reminder-sites" id="reminder-morning-sites" aria-live="polite">Checking pending sites…</div>
+                </div>
+                <div class="daily-reminder" data-stage="request">
+                  <div class="mini-row"><div><strong>Manpower request</strong><small class="reminder-date" id="reminder-request-date">Tomorrow</small></div><button type="button" onclick="copyDaily(this,'request')" aria-describedby="reminder-request-date reminder-request-sites" disabled>Copy</button></div>
+                  <div class="reminder-sites" id="reminder-request-sites" aria-live="polite">Checking pending sites…</div>
+                </div>
+                <div class="daily-reminder" data-stage="evening">
+                  <div class="mini-row"><div><strong>End time submission</strong><small class="reminder-date" id="reminder-evening-date">Yesterday</small></div><button type="button" onclick="copyDaily(this,'evening')" aria-describedby="reminder-evening-date reminder-evening-sites" disabled>Copy</button></div>
+                  <div class="reminder-sites" id="reminder-evening-sites" aria-live="polite">Checking pending sites…</div>
+                </div>
               </div>
             </section>
             <div class="tasks">
@@ -389,10 +407,38 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
       return response.json();
     }
 
-    async function reminderText(stage,date){
+    const DAILY_REMINDERS={};
+    function dailyReminderDate(stage){return localISODate(stage==="request"?1:stage==="evening"?-1:0);}
+    function renderDailyReminder(stage,details,error=false){
+      const panel=document.querySelector(`#daily-reminders [data-stage="${stage}"]`);
+      if(!panel)return;
+      DAILY_REMINDERS[stage]=error?{error:true}:details;
+      const date=details?.date||dailyReminderDate(stage);
+      document.getElementById(`reminder-${stage}-date`).textContent=({morning:"Today",request:"Tomorrow",evening:"Yesterday"})[stage]+" · "+fmtDMY(date);
+      const sites=document.getElementById(`reminder-${stage}-sites`),button=panel.querySelector("button");
+      if(error){sites.textContent="Pending sites could not be loaded. Retry before copying.";button.disabled=false;button.textContent="Retry";return;}
+      const pending=details.pending;
+      sites.innerHTML=pending.length
+        ?`<span>${pending.length} pending site${pending.length===1?"":"s"}</span><ul class="reminder-site-list">${pending.map(site=>`<li>${esc(site.site_name)}</li>`).join("")}</ul>`
+        :"No pending sites — all submitted.";
+      button.disabled=!pending.length;button.textContent="Copy";
+    }
+    async function loadDailyReminders(){
+      const directory=reminderData("sites?reminders=1");
+      await Promise.allSettled(["morning","request","evening"].map(async stage=>{
+        const date=dailyReminderDate(stage),label=({morning:"Today",request:"Tomorrow",evening:"Yesterday"})[stage];
+        document.getElementById(`reminder-${stage}-date`).textContent=label+" · "+fmtDMY(date);
+        const button=document.querySelector(`#daily-reminders [data-stage="${stage}"] button`);
+        button.disabled=true;button.textContent="Copy";
+        document.getElementById(`reminder-${stage}-sites`).textContent="Checking pending sites…";
+        try{renderDailyReminder(stage,await reminderDetails(stage,date,directory));}
+        catch(_){renderDailyReminder(stage,{date},true);}
+      }));
+    }
+    async function reminderDetails(stage,date,directoryPromise){
       const request=stage==="request";
       const [directory,submissions,off]=await Promise.all([
-        reminderData("sites?reminders=1"),
+        directoryPromise||reminderData("sites?reminders=1"),
         reminderData((request?"requests":"dashboard")+"?date="+date),
         request?reminderData("site_off?date="+date):[]
       ]);
@@ -410,24 +456,29 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
           return matches.length===1?matches[0]:{site_name:name};
         });
       }
-      if(!pending.length) return "";
+      pending.sort((a,b)=>a.site_name.localeCompare(b.site_name));
+      if(!pending.length) return {date,pending,text:""};
       const [title,action]={
         morning:["Morning attendance","Please mark each worker present or absent in VCMS."],
         request:["Manpower request","Please submit tomorrow’s manpower request in VCMS before 4:00 PM today."],
-        evening:["End time submission","Please submit workers’ end times in VCMS once work is complete."]
+        evening:["End time submission","Please submit workers’ end times for the work date above in VCMS."]
       }[stage];
       const rows=pending.map((site,i)=>{
         const names=(site.supervisors||[]).map(s=>s.name && s.name!=="?"?s.name:"Name unavailable");
         const label=names.join(", ") || (site.supervisors?"No supervisor assigned":"Supervisor unavailable");
         return (i+1)+". "+site.site_name+" — "+label;
       });
-      return ["*"+title+" reminder*","Work date: "+fmtDMY(date),"","Pending sites and supervisors:",...rows,"",action,"Thank you."].join("\n");
+      const text=["*"+title+" reminder*","Work date: "+fmtDMY(date),"","Pending sites and supervisors:",...rows,"",action,"Thank you."].join("\n");
+      return {date,pending,text};
     }
 
     async function sendReminder(stage,date,button,whatsapp=false){
+      const daily=!!button?.closest("#daily-reminders");
       if(button) { button.disabled=true; button.textContent="Checking…"; }
       try {
-        const text=await reminderText(stage,date);
+        const details=await reminderDetails(stage,date),text=details.text;
+        if(daily)renderDailyReminder(stage,details);
+        if(button)button.disabled=true;
         if(!text){ alert("No pending sites for "+fmtDMY(date)+"."); return; }
         if(whatsapp){
           location.href="https://wa.me/?text="+encodeURIComponent(text);
@@ -438,16 +489,17 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
           if(button) button.textContent="Copied";
           else alert("Reminder copied — paste it in the group");
         } catch { window.prompt("Copy this reminder:",text); }
-      } catch { alert("Could not check pending sites. Please try again."); }
+      } catch { if(daily)renderDailyReminder(stage,{date},true);alert("Could not check pending sites. Please try again."); }
       finally {
         if(button){
-          button.disabled=false;
-          if(button.textContent==="Copied") setTimeout(()=>button.textContent="Copy",1800);
-          else button.textContent="Copy";
+          button.disabled=daily&&DAILY_REMINDERS[stage]?.pending?.length===0;
+          const label=daily&&DAILY_REMINDERS[stage]?.error?"Retry":"Copy";
+          if(button.textContent==="Copied") setTimeout(()=>{if(button.textContent==="Copied")button.textContent=label;},1800);
+          else button.textContent=label;
         }
       }
     }
-    function copyDaily(button,stage){ return sendReminder(stage,localISODate(stage==="request"?1:0),button); }
+    function copyDaily(button,stage){ return sendReminder(stage,dailyReminderDate(stage),button); }
     function copyReminder(stage,previous){ return sendReminder(stage,previous?PRDATE:RDATE); }
     function shareReminder(stage,previous){ return sendReminder(stage,previous?PRDATE:RDATE,null,true); }
 
@@ -521,6 +573,7 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
     async function loadHomeDashboard(){
       if(HOME_LOADING)return;
       HOME_LOADING=true;
+      loadDailyReminders();
       const managerFollow=["admin","general_manager","operation_manager","main_sup","wshc_lead"].includes(ME?.role);
       desktopSkeleton();
       document.getElementById("daily-status").textContent="Loading manpower and submission status…";
