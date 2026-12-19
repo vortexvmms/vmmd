@@ -144,6 +144,12 @@ body.legacy-blue-home{
 body.legacy-blue-home .tasks{position:static!important;top:auto!important;max-height:none!important}
 body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
 </style>
+  <style>
+    #daily-reminders {margin-bottom:12px}
+    @media(max-width:900px){body.sup-mobile .home-wrap>div.reminder-column{display:block!important}body.sup-mobile .reminder-column .tasks{display:none!important}}
+    #daily-reminders button { background:var(--vcms-brand,#0a058f); color:white; border:0; border-radius:7px; padding:8px 12px; font-weight:600; cursor:pointer }
+    #daily-reminders .mini-row {display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 0}
+  </style>
 </head>
 <body class="shell legacy-blue-home">
   <div class="backdrop" onclick="toggleNav(false)"></div>
@@ -215,7 +221,15 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
               </div>
             </div>
           </div>
-          <div>
+          <div class="reminder-column">
+            <section class="mini-card" id="daily-reminders">
+              <div class="mini-head">Daily reminders</div>
+              <div class="mini-body">
+                <div class="mini-row">Morning attendance<button onclick="copyDaily(this,'morning')">Copy</button></div>
+                <div class="mini-row">Manpower request<button onclick="copyDaily(this,'request')">Copy</button></div>
+                <div class="mini-row">End time submission<button onclick="copyDaily(this,'evening')">Copy</button></div>
+              </div>
+            </section>
             <div class="tasks">
               <div class="th">Today tasks for you<a href="todo.html" style="color:#fff;font-size:12px;font-weight:700;text-decoration:none;opacity:.9">Edit ›</a></div>
               <div class="tb" id="tasks-body"><p style="color:#9CA3AF;font-size:13px">Loading…</p></div>
@@ -279,11 +293,12 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
       const permitted=new Set(roleNav(role).flatMap(section=>section.items.map(item=>item[1])));
       if(ME && (["admin","general_manager","operation_manager","main_sup"].includes(ME.role) || ME.menu?.includes("store.html"))) permitted.add("store.html");
       if (["admin","general_manager","operation_manager","main_sup","site_sup","safety_sup","wshc","wshc_lead","logistics_sup"].includes(ME?.role)) permitted.add("store-deliveries.html");
+      if (["admin","general_manager","operation_manager","hr_assistant","main_sup","wshc_lead","wshc","safety_sup"].includes(role)) permitted.add("safe-manhours.html");
       return [
         {items:[["Home","home.html","home"],["My Tasks","todo.html","check"]]},
         {grp:"Daily Site Work",items:[["Request Manpower","request.html","cal"],["Mark Attendance","attendance.html","chk"],["End-Time Verification","verify.html","clk"],["Submit Daily Report","dpr.html","doc"],["WhatsApp Messages","whatsapp.html","chat"]]},
         {grp:"Manpower & Sites",items:[["Worker Directory","workers.html","user"],["Site Directory","sites.html","bld"],["Worker Allocation","allocation.html","cal"]]},
-        {grp:"Safety & Training",items:[["Training Records","worker-cards.html","document"],["Site Induction Register (SIC)","sic-register.html","shield"]]},
+        {grp:"Safety & Training",items:[["Monthly Safe Man-Hours","safe-manhours.html","shield"],["Training Records","worker-cards.html","document"],["Site Induction Register (SIC)","sic-register.html","shield"]]},
         {grp:"Equipment & Logistics",items:[["Equipment Store","store.html","grid"],["Movement Register","store-deliveries.html","truck"],["Lifting Register (LM/LG)","lifting.html","document"],["Tipper Truck Supply","tipper-trucks.html","truck"]]},
         {grp:"Projects & Planning",items:[["Project Directory","dpr-projects.html","bld"],["Work Programme","planning.html","cal"],["Site Camera","camera.html","chart"],["Daily Report History","dprlist.html","list"]]},
         {grp:"Procurement",items:[["Create Purchase Request","pr-new.html","cart"],["Purchase Request Register","pr-directory.html","list"],["Import Purchase Requests","pr-import.html","doc"],["Purchase Request Status","pr-dashboard.html","chart"]]},
@@ -365,6 +380,19 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
     const KI={u:'<circle cx="9" cy="8" r="3"/><path d="M3.5 20c0-3 2.5-5 5.5-5s5.5 2 5.5 5"/>',lv:'<path d="M20 8s-4 0-8 4M4 20c6-2 8-6 8-8"/>',st:'<path d="M4 20V6l6-2 6 2v14M3 20h18"/>',cl:'<rect x="6" y="4.5" width="12" height="15" rx="2"/><path d="M9 10h6M9 13h6"/>',med:'<rect x="5" y="8" width="14" height="12" rx="2"/><path d="M12 11v6M9 14h6M9 4h6v4H9z"/>',sun:'<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>',mn:'<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',ck:'<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',bo:'<path d="M13 3L4 14h6l-1 7 9-11h-6z"/>',sg:'<path d="M4 6h16M4 6l6 6-6 6h16"/>'};
 
     let MPEND=[], EPEND=[], RDATE="", PMPEND=[], PEPEND=[], PRDATE="", ME=null;
+    async function copyDaily(button,stage){
+      const messages={
+        morning:"Please submit today's morning attendance in VCMS. Mark each worker present or absent.",
+        request:"Please submit tomorrow's manpower request in VCMS before 4:00 PM today.",
+        evening:"Please submit today's end times in VCMS once work is complete."
+      };
+      const text="Good day, team! "+messages[stage]+" Thank you.";
+      try {
+        await navigator.clipboard.writeText(text);
+        button.textContent="Copied";
+        setTimeout(()=>button.textContent="Copy",1800);
+      } catch { window.prompt("Copy this reminder:",text); }
+    }
     function reminderText(stage,previous){ const arr=previous?(stage==="morning"?PMPEND:PEPEND):(stage==="morning"?MPEND:EPEND); const dt=previous?PRDATE:RDATE; const head=stage==="morning"?"*MORNING ATTENDANCE REMINDER*":"*END TIME REMINDER*"; const ask=stage==="morning"?"These sites have NOT marked morning attendance. Please mark present / absent:":"These sites have NOT submitted end times. Please submit:"; const lines=[head,"*"+fmtDMY(dt)+"*","",ask]; arr.forEach((s,i)=>lines.push(`${i+1}. ${s}`)); return lines.join("\n"); }
     function copyReminder(stage,previous){ const t=reminderText(stage,previous); (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>alert("Reminder copied — paste it in the group")).catch(()=>window.prompt("Copy this reminder:",t)); }
     function shareReminder(stage,previous){ window.open("https://wa.me/?text="+encodeURIComponent(reminderText(stage,previous)),"_blank"); }

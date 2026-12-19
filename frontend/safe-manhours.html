@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#C00000">
+  <title>VCMS — Monthly Safe Man-Hours</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icons/icon-192.png">
+  <script src="js/theme-boot.js?v=20260927-1"></script><link rel="stylesheet" href="css/theme-boot.css?v=20260927-1"><link rel="stylesheet" href="css/app.css">
+  <script src="js/core-bundle.js?v=20260904-history1"></script>
+  <script src="js/auth.js?v=20261108-mobile1"></script><script src="js/ui.js?v=20260825-ui5"></script>
+  <style>
+    body{background:var(--vcms-page,#f2f4f7);color:var(--vcms-ink,#172231);font:15px/1.5 system-ui}
+    main{max-width:760px;margin:auto;padding:20px}
+    h1{font-size:24px;margin:16px 0}
+    section{background:var(--vcms-surface,white);border:1px solid #d7dee6;border-radius:14px;margin-top:16px;padding:20px}
+    input[type=month],button{font:inherit;border:1px solid #ccd3dd;padding:9px 14px;border-radius:8px}
+    button{cursor:pointer;background:#172231;color:white;font-weight:600;border:none}
+    #share{background:#087449}
+    button:disabled{opacity:.45;cursor:default}
+    pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.8;margin:0 0 16px}
+    pre::first-line{font-weight:700}
+    .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
+    #status{margin-top:12px}
+  </style>
+</head>
+<body>
+<main>
+  <a href="home.html">‹ Home</a>
+  <h1>Monthly Safe Man-Hours</h1>
+  <form id="filters">
+    <label>Month <input type="month" id="month" required></label>
+    <button>Load</button>
+  </form>
+  <p id="status" role="status"></p>
+  <section id="report" hidden>
+    <pre id="preview"></pre>
+    <label><input type="checkbox" id="verified"> I have checked the attendance and safety records and confirm these hours qualify as safe man-hours.</label>
+    <div class="actions">
+      <button id="copy" disabled>Copy report</button>
+      <button id="share" disabled>Share to WhatsApp</button>
+    </div>
+  </section>
+</main>
+<script>
+requireLogin();
+const byId = id => document.getElementById(id);
+const month = byId("month");
+const verified = byId("verified");
+const now = new Date();
+month.value = new Date(Date.UTC(now.getFullYear(), now.getMonth()-1, 1)).toISOString().slice(0,7);
+
+function formatReport(data) {
+  const hours = row => (Number(row.nh) + Number(row.ot)).toFixed(1);
+  const period = new Date(data.month+"-01T00:00:00").toLocaleDateString("en-GB",{month:"long",year:"numeric"});
+  return [
+    "Monthly Safe Man-Hours • "+period,
+    "Total: "+hours(data.totals)+" h",
+    "Normal: "+data.totals.nh+" h | Overtime: "+data.totals.ot+" h",
+    "", "By site",
+    ...data.sites.map(site => site.site+" — "+hours(site)+" h")
+  ].join("\n");
+}
+
+let generation = 0;
+function resetReport() {
+  generation++;
+  byId("report").hidden = true;
+  verified.checked = false;
+  byId("share").disabled = byId("copy").disabled = true;
+  byId("status").textContent = "";
+}
+async function loadReport() {
+  resetReport();
+  if (!month.value) return;
+  const request = generation;
+  const status = byId("status");
+  status.textContent = "Loading attendance…";
+  try {
+    const response = await vmmsApi("/api/v1/reports/manhours?month="+month.value);
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (request !== generation) return;
+    if (!data.sites.length || !(Number(data.totals.nh)+Number(data.totals.ot)>0)) {
+      status.textContent = "No recorded hours for this month.";
+      return;
+    }
+    byId("preview").textContent = formatReport(data);
+    status.textContent = "Based on attendance visible to you. "+(data.locked ? "Payroll month closed." : "Payroll month open. Hours may change.");
+    byId("report").hidden = false;
+  } catch {
+    if (request === generation) status.textContent = "Could not load hours. Select Load to retry.";
+  }
+}
+month.oninput = resetReport;
+month.onchange = loadReport;
+byId("filters").onsubmit = event => { event.preventDefault(); loadReport(); };
+verified.onchange = () => {
+  byId("share").disabled = byId("copy").disabled = !verified.checked;
+};
+byId("copy").onclick = async () => {
+  const text = byId("preview").textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    byId("copy").textContent = "Copied";
+    setTimeout(()=>byId("copy").textContent="Copy report",1800);
+  } catch { window.prompt("Copy this report:",text); }
+};
+byId("share").onclick = () => {
+  window.open("https://wa.me/?text="+encodeURIComponent(byId("preview").textContent),"_blank","noopener,noreferrer");
+};
+loadReport();
+</script>
+</body>
+</html>
