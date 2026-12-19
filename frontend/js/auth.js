@@ -191,15 +191,20 @@ async function vmmsApi(path, options = {}) {
         "Authorization": `Bearer ${s.access_token}`,
       },
     };
-    // Limit only startup reads. Keep longer uploads and writes unchanged.
-    if (method === "GET" && /^\/api\/v1\/(me|dashboard)(?:\?|$)/.test(path)) {
+    // Bound dashboard startup and its supporting reads; uploads and writes keep their existing behavior.
+    if (method === "GET" && /^\/api\/v1\/(me|dashboard|sites|attendance)(?:\?|$)/.test(path)) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 75000);
+      const abort = () => controller.abort();
+      if(options.signal){
+        if(options.signal.aborted) abort();
+        else options.signal.addEventListener("abort",abort,{once:true});
+      }
       try {
         return await fetch(`${VMMS_CONFIG.BACKEND_URL}${path}`, {
           ...requestOptions, signal: controller.signal,
         });
-      } finally { clearTimeout(timer); }
+      } finally { clearTimeout(timer); if(options.signal)options.signal.removeEventListener("abort",abort); }
     }
     return fetch(`${VMMS_CONFIG.BACKEND_URL}${path}`, requestOptions);
   };
@@ -215,7 +220,7 @@ async function vmmsApi(path, options = {}) {
     for (let attempt = 0; attempt < 3; attempt++) {
       try { r = await doFetch(); lastErr = null; break; }
       catch (netErr) {
-        if (netErr && netErr.message === "NOT_SIGNED_IN") throw netErr;
+        if ((netErr && netErr.message === "NOT_SIGNED_IN") || netErr?.name === "AbortError" || options.signal?.aborted) throw netErr;
         lastErr = netErr;
         await new Promise(res => setTimeout(res, 1000 * (attempt + 1)));  // 1s, then 2s
       }

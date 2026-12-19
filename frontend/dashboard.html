@@ -9,7 +9,7 @@
   <link rel="icon" href="icons/icon-192.png">
   <script src="js/theme-boot.js?v=20260927-1"></script><link rel="stylesheet" href="css/theme-boot.css?v=20260927-1"><link rel="stylesheet" href="css/app.css">
   <script src="js/core-bundle.js?v=20260904-history1"></script>
-  <script src="js/auth.js?v=20260813-8"></script><script src="js/ui.js?v=20260825-ui5"></script>
+  <script src="js/auth.js?v=20261219-dashboard1"></script><script src="js/ui.js?v=20260825-ui5"></script>
   <script>window.esc=window.esc||function(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c];});};window.VMMS_TIER=window.VMMS_TIER||{full:["admin","general_manager","operation_manager","hr_assistant"],manager:["main_sup","wshc_lead"],supervisor:["site_sup","safety_sup","wshc","logistics_sup"]};window.isFull=window.isFull||function(r){return VMMS_TIER.full.indexOf(r)!==-1};window.isManager=window.isManager||function(r){return VMMS_TIER.manager.indexOf(r)!==-1};window.isSupervisor=window.isSupervisor||function(r){return VMMS_TIER.supervisor.indexOf(r)!==-1};window.isCoordinator=window.isCoordinator||function(r){return isFull(r)||isManager(r)};</script>
   <style>
     .print-only { display: none; }
@@ -317,23 +317,45 @@
       finally { renderLeaveTable(); }
     }
 
+    function dashboardError(){
+      DASH=null; LEAVE_ROWS=[]; MPEND=[]; EPEND=[]; RDATE="";
+      document.getElementById("asof").textContent="Dashboard unavailable";
+      document.getElementById("cards").innerHTML='<div role="alert" class="dpanel p-4">Dashboard data could not be loaded. <button onclick="boot()" class="bg-red-700 text-white rounded-lg px-3 py-2">Retry</button></div>';
+      for(const id of ["m-pending","m-completed","e-pending","e-completed"])document.getElementById(id).textContent="Unavailable";
+      for(const id of ["sites","sites-foot","leaders"])document.getElementById(id).innerHTML="";
+      document.getElementById("leave-page-info").textContent="Leave data unavailable";
+      document.getElementById("leaders-empty").classList.add("hidden");
+      for(const id of ["m-remind","e-remind","m-noalloc-wrap"])document.getElementById(id).classList.add("hidden");
+    }
     async function boot() {
+      try {
       const r = await vmmsApi("/api/v1/me");
-      if (r.ok) { ME = await r.json(); }
+      if (!r.ok) throw new Error("Profile unavailable");
+      ME = await r.json();
       // site → supervisor names, for the end-time reminder message
       const rs = await vmmsApi("/api/v1/sites");
+      if(!rs.ok)throw new Error("Site directory unavailable");
       if (rs.ok) (await rs.json()).forEach(s => {
         SUPMAP[s.site_name] = (s.supervisors || []).map(x => x.name);
       });
-      document.getElementById("date").value = todayIso();
+      if(!document.getElementById("date").value) document.getElementById("date").value = todayIso();
       await load();
+      } catch(error) {
+        if(error && error.message==="NOT_SIGNED_IN"){location.replace("login.html");return;}
+        dashboardError();
+      }
     }
 
+    let DASH_LOAD=0;
     async function load() {
+      const loadId=++DASH_LOAD;
+      document.getElementById("asof").textContent="Loading…";
+      try {
       const date = document.getElementById("date").value || todayIso();
       const r = await vmmsApi(`/api/v1/dashboard?date=${date}`);
-      if (!r.ok) { if (r.status === 401) vmmsLogout(); return; }
+      if (!r.ok) throw new Error("Dashboard unavailable");
       const d = await r.json();
+      if(loadId!==DASH_LOAD)return;
       DASH = d;
 
       document.getElementById("asof").textContent = `As of ${fmtDMY(d.date)}`;
@@ -420,6 +442,11 @@
 
       // Leave leaderboard — who took the most MC / AL / UL this month
       LEAVE_ROWS=d.leave_leaders||[];LEAVE_PAGE=1;renderLeaveTable();
+      } catch(error) {
+        if(loadId!==DASH_LOAD)return;
+        if(error && error.message==="NOT_SIGNED_IN"){location.replace("login.html");return;}
+        dashboardError();
+      }
     }
 
     document.getElementById("date").addEventListener("change", () => { WCACHE = SCACHE = null; load(); });
