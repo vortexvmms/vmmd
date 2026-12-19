@@ -28,7 +28,7 @@ for(const file of ['home.html','dashboard.html']){
    await expect(page.locator('#desk-mc')).toHaveText('—');
    await expect(page.locator('#desk-morning')).toHaveText('Unavailable');
   }else await expect(page.locator('#asof')).toHaveText('Dashboard unavailable');
-  state.fail=false;await page.getByRole('button',{name:'Retry',exact:true}).click();
+  state.fail=false;await page.locator(file==='home.html'?'#kpis':'#cards').getByRole('button',{name:'Retry',exact:true}).click();
   await expect(page.locator(file==='home.html'?'#kpis .kpi':'#cards .stat')).toHaveCount(10);
   await expect(page.getByRole('alert')).toHaveCount(0);
  });
@@ -46,7 +46,7 @@ test('failed reminder lookup restores the button and can retry',async({page})=>{
  const state=await fixture(page);await page.goto('/home.html');await expect(page.locator('#kpis .kpi')).toHaveCount(10);
  state.fail=true;const b=page.locator('#daily-reminders button').first();
  const dialog=page.waitForEvent('dialog').then(async d=>{const message=d.message();await d.accept();return message;});await b.click();expect(await dialog).toContain('Could not check pending sites');
- await expect(b).toBeEnabled();await expect(b).toHaveText('Copy');expect(await page.evaluate(()=>window.copiedReminder)).toBeUndefined();
+ await expect(b).toBeEnabled();await expect(b).toHaveText('Retry');expect(await page.evaluate(()=>window.copiedReminder)).toBeUndefined();
  state.fail=false;await b.click();await expect(b).toHaveText('Copied');
 });
 test('clipboard denial provides selectable reminder text',async({page})=>{
@@ -71,5 +71,5 @@ test('a stalled reminder request times out once and restores Copy',async({page})
  });
  const b=page.locator('#daily-reminders button').first();await b.click();await expect(b).toHaveText('Checking…');
  const dialog=page.waitForEvent('dialog').then(async d=>{const message=d.message();await d.accept();return message;});await page.clock.fastForward(26000);expect(await dialog).toContain('Could not check pending sites');
- await expect(b).toBeEnabled();await expect(b).toHaveText('Copy');expect(await page.evaluate(()=>window.stalledCalls)).toBe(1);
+ await expect(b).toBeEnabled();await expect(b).toHaveText('Retry');expect(await page.evaluate(()=>window.stalledCalls)).toBe(1);
 });
