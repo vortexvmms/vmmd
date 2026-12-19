@@ -11,7 +11,7 @@
   <script src="js/theme-boot.js?v=20260927-1"></script><link rel="stylesheet" href="css/theme-boot.css?v=20260927-1"><link rel="stylesheet" href="css/app.css">
   <script src="js/core-bundle.js?v=20260904-history1"></script>
   <script src="js/attendance-completion.js?v=20261002-1"></script>
-  <script src="js/auth.js?v=20261108-mobile1"></script><script src="js/ui.js?v=20260825-ui5"></script>
+  <script src="js/auth.js?v=20261219-dashboard1"></script><script src="js/ui.js?v=20260825-ui5"></script>
   <script>window.esc=window.esc||function(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c];});};window.VMMS_TIER=window.VMMS_TIER||{full:["admin","general_manager","operation_manager","hr_assistant"],manager:["main_sup","wshc_lead"],supervisor:["site_sup","safety_sup","wshc","logistics_sup"]};window.isFull=window.isFull||function(r){return VMMS_TIER.full.indexOf(r)!==-1};window.isCoordinator=window.isCoordinator||function(r){return isFull(r)||["main_sup","wshc_lead"].indexOf(r)!==-1};</script>
   <style>
     :root{ --brand:#C00000; --brand2:#A50E0E; --ink:#1F2328; --muted:#6B7280; --line:#E5E7EB; --bg:#E4E7EC; }
@@ -381,7 +381,10 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
 
     let RDATE="", PRDATE="", ME=null;
     async function reminderData(path){
-      const response=await vmmsApi("/api/v1/"+path,{cache:"no-store"});
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),25000);
+      let response;
+      try { response=await vmmsApi("/api/v1/"+path,{cache:"no-store",signal:controller.signal}); }
+      finally { clearTimeout(timer); }
       if(!response.ok) throw new Error("Submission lookup failed");
       return response.json();
     }
@@ -400,7 +403,8 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
         const excluded=new Set([...off,...submissions.map(row=>row.site_id)]);
         pending=sites.filter(site=>site.status==="active" && !excluded.has(site.id));
       } else {
-        const names=stage==="morning"?submissions.morning_pending:submissions.evening_pending;
+        const names=stage==="morning"?submissions.morning_pending:(submissions.evening_pending||submissions.pending_updates);
+        if(!Array.isArray(names))throw new Error("Invalid submission status");
         pending=names.filter(name=>name.trim().toUpperCase()!=="HOME LEAVE").map(name=>{
           const matches=sites.filter(site=>site.site_name===name);
           return matches.length===1?matches[0]:{site_name:name};
@@ -496,6 +500,32 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
       loadTasks();
       desktopSkeleton();
 
+      await loadHomeDashboard();
+    }
+    function homeDashboardError(){
+      HOME_DASH=null;
+      const retry='<button class="tbtn" type="button" onclick="ME?loadHomeDashboard():location.reload()">Retry</button>';
+      document.getElementById("kpis").innerHTML='<p role="alert">Manpower dashboard unavailable. Please retry.</p>'+retry;
+      document.getElementById("daily-status").textContent="Dashboard data could not be loaded. Please retry.";
+      document.getElementById("daily-status-pill").textContent="DATA UNAVAILABLE";
+      document.getElementById("exceptions").innerHTML='<p>Submission status unavailable.</p>';
+      for(const id of ["desk-morning","desk-evening","m-pend","m-done","e-pend","e-done"])document.getElementById(id).textContent="Unavailable";
+      for(const id of ["desk-mc","desk-al","desk-ul"])document.getElementById(id).textContent="—";
+      for(const id of ["sites","sites-foot","home-leave-leaders"])document.getElementById(id).innerHTML="";
+      document.getElementById("home-leave-count").textContent="Leave data unavailable";
+      document.getElementById("home-leave-empty").style.display="none";
+      for(const id of ["m-remind","e-remind","ready-submissions"])document.getElementById(id).classList.add("hidden");
+      for(const id of ["desk-m-copy","desk-e-copy"])document.getElementById(id).style.display="none";
+    }
+    let HOME_LOADING=false;
+    async function loadHomeDashboard(){
+      if(HOME_LOADING)return;
+      HOME_LOADING=true;
+      const managerFollow=["admin","general_manager","operation_manager","main_sup","wshc_lead"].includes(ME?.role);
+      desktopSkeleton();
+      document.getElementById("daily-status").textContent="Loading manpower and submission status…";
+      document.getElementById("daily-status-pill").textContent="CHECKING";
+      try {
       const dr=await vmmsApi("/api/v1/dashboard?date="+REPORT_DATE);
       if(dr.ok){
         const d=await dr.json();
@@ -529,11 +559,11 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
         if(currentStates){const readyNames=new Set(currentReady.map(s=>s.name));document.getElementById('e-pend').textContent=ep.filter(n=>!readyNames.has(n)).join(', ')||'None';
           document.getElementById('e-pend').previousElementSibling.textContent='INCOMPLETE';}
         let pd=d, prevOk=window.innerWidth<=900||!managerFollow;
-        if(window.innerWidth>900&&managerFollow){const pdr=await vmmsApi("/api/v1/dashboard?date="+localISODate(-1));if(pdr.ok){pd=await pdr.json();prevOk=true;}}
+        if(window.innerWidth>900&&managerFollow){try{const pdr=await vmmsApi("/api/v1/dashboard?date="+localISODate(-1));if(pdr.ok){pd=await pdr.json();prevOk=true;}}catch(_){} }
         const pmp=prevOk?(pd.morning_pending||[]).filter(nl):[], pmd=prevOk?(pd.morning_completed||[]).filter(nl):[];
         const pep=prevOk?(pd.evening_pending||pd.pending_updates||[]).filter(nl):[], ped=prevOk?(pd.evening_completed||pd.completed_updates||[]).filter(nl):[];
         PRDATE=prevOk?(pd.date||localISODate(-1)):localISODate(-1);
-        const previousStates=PRDATE===RDATE?currentStates:await savedSiteStates(PRDATE);
+        const previousStates=!prevOk?null:PRDATE===RDATE?currentStates:await savedSiteStates(PRDATE);
         const previousReady=(previousStates||[]).filter(s=>s.ready&&pep.includes(s.name));
         const previousReadyNames=new Set(previousReady.map(s=>s.name));
         const incomplete=pep.filter(n=>!previousReadyNames.has(n));
@@ -544,11 +574,11 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
         const mc=document.getElementById("desk-mc"), al=document.getElementById("desk-al"), ul=document.getElementById("desk-ul");
         if(mc) mc.textContent=d.today_mc??0;if(al) al.textContent=d.today_al??0;if(ul) ul.textContent=d.today_ul??0;
         const dm=document.getElementById("desk-morning"), de=document.getElementById("desk-evening");
-        if(dm) dm.textContent=pmp.length?`${pmd.length}/${pmd.length+pmp.length} sites submitted`:"All sites submitted";
-        if(de) de.textContent=pep.length?`${ped.length}/${ped.length+pep.length} sites submitted`:"All sites submitted";
-        const dmd=document.getElementById("desk-morning-dot"), ded=document.getElementById("desk-evening-dot");if(dmd) dmd.style.background=pmp.length?"#D97706":"#16A34A";if(ded) ded.style.background=pep.length?"#D97706":"#16A34A";
+        if(dm) dm.textContent=!prevOk?"Unavailable":pmp.length?`${pmd.length}/${pmd.length+pmp.length} sites submitted`:"All sites submitted";
+        if(de) de.textContent=!prevOk?"Unavailable":pep.length?`${ped.length}/${ped.length+pep.length} sites submitted`:"All sites submitted";
+        const dmd=document.getElementById("desk-morning-dot"), ded=document.getElementById("desk-evening-dot");if(dmd) dmd.style.background=!prevOk?"#9CA3AF":pmp.length?"#D97706":"#16A34A";if(ded) ded.style.background=!prevOk?"#9CA3AF":pep.length?"#D97706":"#16A34A";
         const followDate=document.getElementById("desk-follow-date");if(followDate) followDate.textContent=fmtDMY(PRDATE);
-        const ex=document.getElementById("exceptions");if(ex){let eh="";if(pmp.length)eh+=`<div class="mini-row"><span><i class="status-dot" style="background:#D97706"></i>Previous attendance pending</span><span class="count">${pmp.length}</span></div>`;if(incomplete.length)eh+=`<div class="mini-row" data-incomplete="1"><span><i class="status-dot" style="background:#C00000"></i>${previousStates?'Previous attendance / end times incomplete':'Previous end time pending'}</span><span class="count">${incomplete.length}</span></div>`;if(previousReady.length)eh+=`<div class="mini-row"><span>Ready to submit · ${esc(fmtDMY(PRDATE))}</span><span class="count">${previousReady.length}</span></div>${submissionLinks(previousReady,PRDATE)}`;if(!eh)eh='<div class="mini-row"><span><i class="status-dot" style="background:#16A34A"></i>No previous-day exceptions</span><span class="count">✓</span></div>';ex.innerHTML=eh;}
+        const ex=document.getElementById("exceptions");if(ex){let eh="";if(pmp.length)eh+=`<div class="mini-row"><span><i class="status-dot" style="background:#D97706"></i>Previous attendance pending</span><span class="count">${pmp.length}</span></div>`;if(incomplete.length)eh+=`<div class="mini-row" data-incomplete="1"><span><i class="status-dot" style="background:#C00000"></i>${previousStates?'Previous attendance / end times incomplete':'Previous end time pending'}</span><span class="count">${incomplete.length}</span></div>`;if(previousReady.length)eh+=`<div class="mini-row"><span>Ready to submit · ${esc(fmtDMY(PRDATE))}</span><span class="count">${previousReady.length}</span></div>${submissionLinks(previousReady,PRDATE)}`;if(!eh)eh='<div class="mini-row"><span><i class="status-dot" style="background:#16A34A"></i>No previous-day exceptions</span><span class="count">✓</span></div>';ex.innerHTML=prevOk?eh:'<p>Previous-day submission status unavailable. <button class="tbtn" onclick="loadHomeDashboard()">Retry</button></p>';}
         if(ex){
           ex.querySelectorAll(".mini-row").forEach(row=>{
             const attendance=row.textContent.includes("attendance")||row.dataset.incomplete==="1";
@@ -575,7 +605,11 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
         if(leaveBody)leaveBody.innerHTML=homeLL.map((w,i)=>`<tr><td style="font-weight:600;color:#111827">${i+1}. ${esc(w.name)} <span style="font-size:11px;color:#9CA3AF">${esc(w.code)}</span></td><td class="r" style="${w.mc?'color:#B45309;font-weight:700':'color:#9CA3AF'}">${w.mc}</td><td class="r" style="${w.al?'color:#0369A1;font-weight:700':'color:#9CA3AF'}">${w.al}</td><td class="r" style="${w.ul?'color:#C2410C;font-weight:700':'color:#9CA3AF'}">${w.ul}</td><td class="r" style="font-weight:800">${w.total}</td></tr>`).join("");
         const leaveCount=document.getElementById("home-leave-count");if(leaveCount)leaveCount.textContent=`Showing ${homeLL.length} of ${ll.length} workers`;
         if(leaveEmpty)leaveEmpty.style.display=ll.length?"none":"block";
-      } else { document.getElementById("kpis").innerHTML='<p style="color:#9CA3AF">Manpower dashboard unavailable.</p>'; }
+      } else { throw new Error("Dashboard unavailable"); }
+      } catch(error) {
+        if(error && error.message==="NOT_SIGNED_IN"){location.replace("login.html");return;}
+        homeDashboardError();
+      } finally { HOME_LOADING=false; }
     }
     async function savedSiteStates(date){
       try{const r=await vmmsApi('/api/v1/attendance?date='+encodeURIComponent(date));if(r.ok){const states=VCMSAttendanceCompletion.sites(await r.json());let pending=[];try{pending=JSON.parse(localStorage.getItem('vcms_attendance_pending_v1')||'[]')}catch(e){}return states.map(s=>({...s,ready:s.ready&&!pending.some(p=>p.site_id===s.id&&p.work_date===date)}));}}catch(e){}
@@ -607,6 +641,7 @@ body.legacy-blue-home .tasks .tb{overflow:visible;max-height:none}
         window.location.replace("login.html");
         return;
       }
+      homeDashboardError();
       console.error("VCMS home startup error",error);
       var panel=document.createElement("div");
       panel.setAttribute("role","alert");
